@@ -1,0 +1,12 @@
+# Copy to configs/paths.yaml or set the matching environment variables.
+# Do not commit machine-specific absolute paths.
+
+data_root: ${CXR_DATA_ROOT}
+checkpoint_root: ${CXR_CHECKPOINT_ROOT}
+artifact_root: ${CXR_ARTIFACT_ROOT}
+experiment_results_root: ${CXR_EXPERIMENT_RESULTS_ROOT}
+
+# Optional device hint for this machine (cpu | cuda | hip).
+# Training on ROCm uses hip; this development GPU uses cuda.
+# Never hard-code a vendor or path in source.
+device: ${CXR_DEVICE}

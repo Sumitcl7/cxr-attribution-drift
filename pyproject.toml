@@ -1,0 +1,17 @@
+[project]
+name = "cxr-attribution-drift"
+version = "0.0.1"
+description = "Environment and experiment code for CXR attribution-drift research."
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "grad-cam>=1.5.7",
+    "pyyaml",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["src", "src.utils"]

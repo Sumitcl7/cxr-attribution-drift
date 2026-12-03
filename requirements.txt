@@ -1,0 +1,8 @@
+# Phase 0 minimal dependencies. Versions are pinned after the project venv install.
+# Install torch/torchvision from the official CUDA wheel index on NVIDIA machines, e.g.:
+#   uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
+# ROCm/HIP wheels belong on the training machine, not this development GPU.
+
+torch
+torchvision
+pyyaml

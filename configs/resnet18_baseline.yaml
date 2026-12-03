@@ -1,0 +1,10 @@
+﻿seed: 42
+model: resnet18
+image_size: 224
+batch_size: 8
+epochs: 5
+learning_rate: 0.0001
+optimizer: AdamW
+weight_decay: 0.0001
+selection_metric: validation_auroc
+test_evaluation_during_training: false
