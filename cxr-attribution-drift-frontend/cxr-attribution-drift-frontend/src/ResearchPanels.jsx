@@ -1,19 +1,23 @@
-﻿
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState } from "react";
 
-const API = 'http://127.0.0.1:8000';
-const models = ['Swin', 'XCiT', 'VMamba'];
+const API = "http://127.0.0.1:8000";
+const models = ["Swin", "XCiT", "VMamba"];
 const fmt = (v) => Number(v).toFixed(3);
 const pct = (v) => `${(Number(v) * 100).toFixed(1)}%`;
 
 export function LiveInferenceSection() {
   const [file, setFile] = useState(null);
-  const [preview, setPreview] = useState('');
+  const [preview, setPreview] = useState("");
   const [results, setResults] = useState(null);
   const [explanations, setExplanations] = useState(null);
   const [loading, setLoading] = useState(false);
   const [explaining, setExplaining] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState("");
+  const [monitoringSession, setMonitoringSession] = useState(null);
+  const [monitoring, setMonitoring] = useState(null);
+  const [monitoringWindows, setMonitoringWindows] = useState([]);
+  const [monitoringError, setMonitoringError] = useState("");
+  const [monitoringStarting, setMonitoringStarting] = useState(false);
 
   useEffect(() => {
     return () => {
@@ -25,8 +29,8 @@ export function LiveInferenceSection() {
     const selected = e.target.files?.[0];
     if (!selected) return;
 
-    if (!selected.type.startsWith('image/')) {
-      setError('Please select a valid image.');
+    if (!selected.type.startsWith("image/")) {
+      setError("Please select a valid image.");
       return;
     }
 
@@ -36,37 +40,91 @@ export function LiveInferenceSection() {
     setPreview(URL.createObjectURL(selected));
     setResults(null);
     setExplanations(null);
-    setError('');
+    setError("");
+  }
+
+  async function startMonitoringSession() {
+    setMonitoringStarting(true);
+    setMonitoringError("");
+
+    try {
+      const response = await fetch(`${API}/api/monitoring/start`, {
+        method: "POST",
+      });
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.detail || "Could not start monitoring session.");
+      }
+
+      setMonitoringSession(data);
+      setMonitoring(null);
+      setMonitoringWindows([]);
+      return data;
+    } catch (err) {
+      setMonitoringError(err.message);
+      throw err;
+    } finally {
+      setMonitoringStarting(false);
+    }
   }
 
   async function runInference() {
     if (!file) return;
 
     setLoading(true);
-    setError('');
+    setError("");
     setResults(null);
     setExplanations(null);
+    setMonitoringError("");
 
     try {
-      const form = new FormData();
-      form.append('file', file);
+      let session = monitoringSession;
+      if (!session?.session_id) {
+        session = await startMonitoringSession();
+      }
 
-      const response = await fetch(`${API}/api/infer`, {
-        method: 'POST',
-        body: form,
-      });
+      const form = new FormData();
+      form.append("file", file);
+
+      const response = await fetch(
+        `${API}/api/infer?monitoring_session_id=${encodeURIComponent(session.session_id)}`,
+        {
+          method: "POST",
+          body: form,
+        },
+      );
 
       const data = await response.json();
 
       if (!response.ok) {
-        throw new Error(data.detail || 'Inference failed.');
+        throw new Error(data.detail || "Inference failed.");
       }
 
       setResults(data);
+
+      if (data.monitoring) {
+        setMonitoring(data.monitoring);
+
+        if (Array.isArray(data.monitoring.window_results)) {
+          setMonitoringWindows((previous) => [
+            ...previous,
+            ...data.monitoring.window_results,
+          ]);
+        }
+
+        if (data.monitoring.status === "not_recorded") {
+          setMonitoringError(
+            data.monitoring.message ||
+              "Inference succeeded, but monitoring did not record this observation.",
+          );
+        }
+      }
     } catch (err) {
       setError(err.message);
     } finally {
       setLoading(false);
+      setMonitoringStarting(false);
     }
   }
 
@@ -74,22 +132,22 @@ export function LiveInferenceSection() {
     if (!file) return;
 
     setExplaining(true);
-    setError('');
+    setError("");
     setExplanations(null);
 
     try {
       const form = new FormData();
-      form.append('file', file);
+      form.append("file", file);
 
       const response = await fetch(`${API}/api/explain`, {
-        method: 'POST',
+        method: "POST",
         body: form,
       });
 
       const data = await response.json();
 
       if (!response.ok) {
-        throw new Error(data.detail || 'Explanation failed.');
+        throw new Error(data.detail || "Explanation failed.");
       }
 
       setExplanations(data);
@@ -106,8 +164,8 @@ export function LiveInferenceSection() {
         <div className="eyebrow">06 / LIVE MODEL INFERENCE</div>
         <h2>Test an individual chest X-ray</h2>
         <p>
-          Compare three trained research architectures and
-          inspect their gradient-based explanations.
+          Compare three trained research architectures and inspect their
+          gradient-based explanations.
         </p>
       </div>
 
@@ -126,9 +184,7 @@ export function LiveInferenceSection() {
             />
           </label>
 
-          {file && (
-            <div className="selected-file">{file.name}</div>
-          )}
+          {file && <div className="selected-file">{file.name}</div>}
         </div>
 
         {preview && (
@@ -140,7 +196,7 @@ export function LiveInferenceSection() {
               onClick={runInference}
               disabled={loading || explaining}
             >
-              {loading ? 'Running models...' : 'Run all three models'}
+              {loading ? "Running models..." : "Run all three models"}
             </button>
 
             <button
@@ -149,8 +205,8 @@ export function LiveInferenceSection() {
               disabled={loading || explaining}
             >
               {explaining
-                ? 'Generating explanations and tests...'
-                : 'Generate Grad-CAM++ explanations'}
+                ? "Generating explanations and tests..."
+                : "Generate Grad-CAM++ explanations"}
             </button>
           </div>
         )}
@@ -166,8 +222,8 @@ export function LiveInferenceSection() {
 
       {explaining && (
         <div className="research-loading">
-          Generating heatmaps and running deletion and stability
-          diagnostics. This may take a little longer.
+          Generating heatmaps and running deletion and stability diagnostics.
+          This may take a little longer.
         </div>
       )}
 
@@ -189,7 +245,7 @@ export function LiveInferenceSection() {
                 <div className="inference-card" key={name}>
                   <div className="inference-model">{name}</div>
 
-                  {item.status === 'success' ? (
+                  {item.status === "success" ? (
                     <>
                       <div className="inference-score">
                         {item.percentage.toFixed(2)}%
@@ -206,12 +262,134 @@ export function LiveInferenceSection() {
                     </>
                   ) : (
                     <div className="result-error">
-                      {item.message || 'Inference failed'}
+                      {item.message || "Inference failed"}
                     </div>
                   )}
                 </div>
               );
             })}
+          </div>
+
+          <div
+            className="research-panel"
+            style={{ marginTop: 24, display: "block" }}
+          >
+            <div className="section-title">
+              <div className="eyebrow">08 / LIVE DRIFT MONITORING</div>
+              <h2>Distribution shift monitor</h2>
+              <p>
+                Sliding-window MMD² monitoring against the frozen PA reference
+                distribution for model outputs and embeddings.
+              </p>
+            </div>
+
+            <div className="inference-heading">
+              <h3>Monitoring session</h3>
+              <span>
+                {monitoringSession
+                  ? `${monitoringSession.session_id.slice(0, 8)} · ${
+                      monitoring?.observations >= 290
+                        ? "Session limit reached"
+                        : "Active"
+                    }`
+                  : "Session starts with first inference"}
+              </span>
+            </div>
+
+            <div className="inference-results">
+              <div className="inference-card">
+                <div className="inference-model">Observations</div>
+                <div className="inference-score">
+                  {monitoring?.observations ?? 0}
+                </div>
+                <div className="inference-threshold">Maximum: 290</div>
+              </div>
+
+              <div className="inference-card">
+                <div className="inference-model">Windows evaluated</div>
+                <div className="inference-score">
+                  {Math.floor(monitoringWindows.length / 6)}
+                </div>
+                <div className="inference-threshold">
+                  Window: 32 · Stride: 8
+                </div>
+              </div>
+
+              <div className="inference-card">
+                <div className="inference-model">Drift alerts</div>
+                <div className="inference-score">
+                  {
+                    monitoringWindows.filter((item) => item.drift_detected)
+                      .length
+                  }
+                </div>
+                <div className="inference-threshold">
+                  Across evaluated windows
+                </div>
+              </div>
+            </div>
+
+            {monitoringError && (
+              <div className="research-error">{monitoringError}</div>
+            )}
+
+            <div className="inference-heading" style={{ marginTop: 20 }}>
+              <h3>Latest monitoring scores</h3>
+              <button
+                type="button"
+                className="run-button"
+                onClick={startMonitoringSession}
+                disabled={monitoringStarting || loading || explaining}
+              >
+                {monitoringStarting ? "Starting..." : "Start new session"}
+              </button>
+            </div>
+
+            {monitoringWindows.length === 0 ? (
+              <p className="inference-threshold">
+                The first monitoring window is evaluated after 32 successful
+                observations.
+              </p>
+            ) : (
+              <div className="inference-results">
+                {monitoringWindows.slice(-6).map((item, index) => (
+                  <div
+                    className="inference-card"
+                    key={`${item.model}-${item.feature_space}-${item.window_start}-${index}`}
+                  >
+                    <div className="inference-model">
+                      {item.model} · {item.feature_space}
+                    </div>
+                    <div className="inference-score">{fmt(item.score)}</div>
+                    <div className="inference-threshold">
+                      Threshold: {fmt(item.threshold)}
+                    </div>
+                    <span className="result-status">
+                      {item.drift_detected
+                        ? "Drift detected"
+                        : "No drift detected"}
+                    </span>
+                    <div className="inference-threshold">
+                      Window: {item.window_start}–{item.window_end}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="research-notice">
+              <b>Monitoring interpretation and limitations</b>
+              <p>
+                Alerts indicate statistical differences from the frozen PA
+                reference distribution; they do not establish clinical drift.
+                Each evaluated window contains 32 observations.
+              </p>
+              <p>
+                Live monitoring currently covers output and embedding
+                representations. Attribution drift is not enabled because
+                complete train/validation calibration data is unavailable.
+              </p>
+            </div>
           </div>
 
           <div className="research-notice">
@@ -228,8 +406,8 @@ export function LiveInferenceSection() {
             <div className="eyebrow">07 / MODEL EXPLAINABILITY</div>
             <h2>Attribution visualizations</h2>
             <p>
-              Gradient-based Grad-CAM++ approximations for the
-              three trained architectures.
+              Gradient-based Grad-CAM++ approximations for the three trained
+              architectures.
             </p>
           </div>
 
@@ -241,9 +419,9 @@ export function LiveInferenceSection() {
                 <div className="explanation-card" key={name}>
                   <h3>{name}</h3>
 
-                  {!item || item.status !== 'success' ? (
+                  {!item || item.status !== "success" ? (
                     <div className="research-error">
-                      {item?.message || 'Explanation unavailable'}
+                      {item?.message || "Explanation unavailable"}
                     </div>
                   ) : (
                     <>
@@ -259,21 +437,13 @@ export function LiveInferenceSection() {
                       <div className="validation-stat">
                         <span>Deletion score drop at 50%</span>
                         <b>
-                          {fmt(
-                            item.deletion_test
-                              ?.score_drop_at_50_percent
-                          )}
+                          {fmt(item.deletion_test?.score_drop_at_50_percent)}
                         </b>
                       </div>
 
                       <div className="validation-stat">
                         <span>Attribution stability</span>
-                        <b>
-                          {fmt(
-                            item.stability_test
-                              ?.cosine_similarity
-                          )}
-                        </b>
+                        <b>{fmt(item.stability_test?.cosine_similarity)}</b>
                       </div>
 
                       <details>
@@ -282,9 +452,8 @@ export function LiveInferenceSection() {
                           {item.deletion_test?.curve?.map((point) => (
                             <div key={point.fraction_removed}>
                               <span>
-                                {Math.round(
-                                  point.fraction_removed * 100
-                                )}% removed
+                                {Math.round(point.fraction_removed * 100)}%
+                                removed
                               </span>
                               <b>{fmt(point.score)}</b>
                             </div>
@@ -302,11 +471,10 @@ export function LiveInferenceSection() {
             <b>Interpretation and validation limitations</b>
             <p>{explanations.notice}</p>
             <p>
-              Deletion and stability scores are diagnostics, not
-              proof of attribution faithfulness. Zero masking can
-              create out-of-distribution inputs. Weight-randomization
-              sanity checks are a separate validation step and are
-              not performed by this endpoint.
+              Deletion and stability scores are diagnostics, not proof of
+              attribution faithfulness. Zero masking can create
+              out-of-distribution inputs. Weight-randomization sanity checks are
+              a separate validation step and are not performed by this endpoint.
             </p>
           </div>
         </div>
@@ -317,14 +485,18 @@ export function LiveInferenceSection() {
 
 export function PadChestSection() {
   const [data, setData] = useState(null);
-  const [error, setError] = useState('');
+  const [error, setError] = useState("");
+  const [monitoringSession, setMonitoringSession] = useState(null);
+  const [monitoringWindows, setMonitoringWindows] = useState([]);
+  const [monitoringError, setMonitoringError] = useState("");
+  const [monitoringStarting, setMonitoringStarting] = useState(false);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     fetch(`${API}/api/padchest`)
       .then(async (response) => {
         if (!response.ok) {
-          throw new Error('Could not load PadChest results.');
+          throw new Error("Could not load PadChest results.");
         }
         return response.json();
       })
@@ -339,8 +511,8 @@ export function PadChestSection() {
         <div className="eyebrow">08 / EXTERNAL VALIDATION</div>
         <h2>PadChest evaluation</h2>
         <p>
-          Saved external-validation predictions evaluated against
-          the PadChest dataset-level binary label mapping.
+          Saved external-validation predictions evaluated against the PadChest
+          dataset-level binary label mapping.
         </p>
       </div>
 
@@ -386,9 +558,7 @@ export function PadChestSection() {
                 <div className="model-card" key={name}>
                   <div className="model-top">
                     <div>
-                      <span className="model-index">
-                        EXTERNAL VALIDATION
-                      </span>
+                      <span className="model-index">EXTERNAL VALIDATION</span>
                       <h3>{name}</h3>
                     </div>
                     <span className="model-chip">PadChest</span>
@@ -401,14 +571,27 @@ export function PadChestSection() {
                   </div>
 
                   <div className="mini-metrics">
-                    <div><span>AUPRC</span><b>{fmt(m.auprc)}</b></div>
-                    <div><span>Accuracy</span><b>{fmt(m.accuracy)}</b></div>
-                    <div><span>F1</span><b>{fmt(m.f1)}</b></div>
+                    <div>
+                      <span>AUPRC</span>
+                      <b>{fmt(m.auprc)}</b>
+                    </div>
+                    <div>
+                      <span>Accuracy</span>
+                      <b>{fmt(m.accuracy)}</b>
+                    </div>
+                    <div>
+                      <span>F1</span>
+                      <b>{fmt(m.f1)}</b>
+                    </div>
                   </div>
 
                   <div className="model-foot">
-                    <span>Sensitivity <b>{pct(m.sensitivity)}</b></span>
-                    <span>Specificity <b>{pct(m.specificity)}</b></span>
+                    <span>
+                      Sensitivity <b>{pct(m.sensitivity)}</b>
+                    </span>
+                    <span>
+                      Specificity <b>{pct(m.specificity)}</b>
+                    </span>
                   </div>
                 </div>
               );
@@ -421,19 +604,30 @@ export function PadChestSection() {
             </div>
             <Table
               headers={[
-                'Model', 'Projection', 'Images',
-                'AUROC', 'AUPRC', 'Sensitivity', 'Specificity'
+                "Model",
+                "Projection",
+                "Images",
+                "AUROC",
+                "AUPRC",
+                "Sensitivity",
+                "Specificity",
               ]}
               rows={models.flatMap((name) =>
-                ['PA', 'AP'].map((projection) => {
-                  const m = data.models[name]?.[projection];
-                  if (!m) return null;
-                  return [
-                    name, projection, m.n,
-                    fmt(m.auroc), fmt(m.auprc),
-                    pct(m.sensitivity), pct(m.specificity)
-                  ];
-                }).filter(Boolean)
+                ["PA", "AP"]
+                  .map((projection) => {
+                    const m = data.models[name]?.[projection];
+                    if (!m) return null;
+                    return [
+                      name,
+                      projection,
+                      m.n,
+                      fmt(m.auroc),
+                      fmt(m.auprc),
+                      pct(m.sensitivity),
+                      pct(m.specificity),
+                    ];
+                  })
+                  .filter(Boolean),
               )}
             />
           </div>
@@ -450,7 +644,7 @@ export function PadChestSection() {
                   <div className="mini-panel" key={name}>
                     <h3>{name}</h3>
                     <Table
-                      headers={['TN', 'FP', 'FN', 'TP']}
+                      headers={["TN", "FP", "FN", "TP"]}
                       rows={[[cm.tn, cm.fp, cm.fn, cm.tp]]}
                     />
                   </div>
@@ -463,10 +657,10 @@ export function PadChestSection() {
             <div className="filter-title">Saved validation plots</div>
             <div className="validation-plots">
               {[
-                ['overall_roc.png', 'Overall ROC'],
-                ['overall_pr.png', 'Overall precision-recall'],
-                ['pa_roc.png', 'PA ROC'],
-                ['pa_pr.png', 'PA precision-recall'],
+                ["overall_roc.png", "Overall ROC"],
+                ["overall_pr.png", "Overall precision-recall"],
+                ["pa_roc.png", "PA ROC"],
+                ["pa_pr.png", "PA precision-recall"],
               ].map(([filename, label]) => (
                 <div className="validation-plot" key={filename}>
                   <h3>{label}</h3>
@@ -516,7 +710,7 @@ function Bar({ value }) {
       <div
         className="bar-fill"
         style={{
-          width: `${Math.max(0, Math.min(100, value * 100))}%`
+          width: `${Math.max(0, Math.min(100, value * 100))}%`,
         }}
       />
     </div>
@@ -528,12 +722,18 @@ function Table({ headers, rows }) {
     <div className="table-wrap">
       <table>
         <thead>
-          <tr>{headers.map((h) => <th key={h}>{h}</th>)}</tr>
+          <tr>
+            {headers.map((h) => (
+              <th key={h}>{h}</th>
+            ))}
+          </tr>
         </thead>
         <tbody>
           {rows.map((row, i) => (
             <tr key={i}>
-              {row.map((cell, j) => <td key={j}>{cell}</td>)}
+              {row.map((cell, j) => (
+                <td key={j}>{cell}</td>
+              ))}
             </tr>
           ))}
         </tbody>

@@ -23,7 +23,7 @@ def parse_args():
     parser.add_argument(
         "--splits",
         nargs="+",
-        choices=["validation", "test"],
+        choices=["train", "validation", "test"],
         default=["validation", "test"],
     )
     parser.add_argument("--batch-size", type=int, default=2)

@@ -1,5 +1,6 @@
 ﻿
 import base64
+import copy
 import io
 
 import numpy as np
@@ -7,82 +8,132 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
+from pytorch_grad_cam import GradCAMPlusPlus
+from pytorch_grad_cam.utils.model_targets import ClassifierOutputTarget
+
+
+# ============================================================
+# MODEL-SPECIFIC TARGET LAYERS
+# ============================================================
 
 TARGET_LAYERS = {
-    "Swin": "layers.3.blocks.1",
-    "XCiT": "blocks.11.local_mp.conv2",
+    "Swin": "layers.3.blocks.1.norm1",
+    "XCiT": "blocks.11.norm1",
     "VMamba": "layers.3.blocks.1",
 }
 
-# ImageNet normalization used by backend/main.py
 MEAN = (0.485, 0.456, 0.406)
 STD = (0.229, 0.224, 0.225)
 
 
-def to_nchw(x, model_name):
+# ============================================================
+# ARCHITECTURE-SPECIFIC RESHAPE TRANSFORMS
+# ============================================================
+
+def reshape_swin(tensor):
+    """
+    Swin output:
+    [B, H, W, C] -> [B, C, H, W]
+    """
+    return tensor.permute(0, 3, 1, 2)
+
+
+def reshape_xcit(tensor):
+    """
+    XCiT output:
+    [B, N, C] -> [B, C, H, W]
+    """
+
+    batch, tokens, channels = tensor.shape
+
+    height = width = int(tokens ** 0.5)
+
+    if height * width != tokens:
+        raise ValueError(
+            f"Unexpected XCiT token count: {tokens}"
+        )
+
+    return (
+        tensor.reshape(batch, height, width, channels)
+        .permute(0, 3, 1, 2)
+    )
+
+
+def get_target_layer(model, model_name):
+
     if model_name == "Swin":
-        return x.permute(0, 3, 1, 2)
-    return x
+        return model.layers[-1].blocks[-1].norm1
 
+    if model_name == "XCiT":
+        return model.blocks[-1].norm1
 
-def make_cam(activation, gradient, model_name):
-    activation = to_nchw(activation, model_name)
-    gradient = to_nchw(gradient, model_name)
+    if model_name == "VMamba":
+        return model.layers[-1].blocks[-1]
 
-    grad2 = gradient.pow(2)
-    grad3 = gradient.pow(3)
-
-    activation_sum = activation.sum(
-        dim=(2, 3), keepdim=True
+    raise ValueError(
+        f"Unknown model: {model_name}"
     )
 
-    denominator = (
-        2 * grad2 + activation_sum * grad3 + 1e-8
+
+def get_reshape_transform(model_name):
+
+    if model_name == "Swin":
+        return reshape_swin
+
+    if model_name == "XCiT":
+        return reshape_xcit
+
+    if model_name == "VMamba":
+        return None
+
+    raise ValueError(
+        f"Unknown model: {model_name}"
     )
 
-    alpha = grad2 / denominator
-    weights = (
-        alpha * F.relu(gradient)
-    ).sum(dim=(2, 3), keepdim=True)
 
-    cam = (weights * activation).sum(dim=1, keepdim=True)
-    cam = F.relu(cam)
-
-    cam = F.interpolate(
-        cam,
-        size=(224, 224),
-        mode="bilinear",
-        align_corners=False,
-    )[0, 0]
-
-    if not torch.isfinite(cam).all():
-        raise ValueError("Non-finite attribution map")
-
-    lo, hi = cam.min(), cam.max()
-
-    if (hi - lo).item() < 1e-8:
-        raise ValueError("Degenerate attribution map")
-
-    return ((cam - lo) / (hi - lo)).detach()
-
+# ============================================================
+# IMAGE OVERLAY
+# ============================================================
 
 def overlay_png(original, cam):
+
     original = original.convert("L").resize((224, 224))
-    gray = np.asarray(original, dtype=np.float32) / 255.0
+
+    gray = np.asarray(
+        original,
+        dtype=np.float32
+    ) / 255.0
 
     heat = cam.detach().cpu().numpy()
 
     red = np.clip(1.5 * heat, 0, 1)
-    green = np.clip(
-        1.5 - np.abs(2 * heat - 1) * 1.5, 0, 1
-    )
-    blue = np.clip(1.2 - 1.5 * heat, 0, 1)
 
-    color = np.stack([red, green, blue], axis=-1)
-    base = np.stack([gray] * 3, axis=-1)
+    green = np.clip(
+        1.5 - np.abs(2 * heat - 1) * 1.5,
+        0,
+        1,
+    )
+
+    blue = np.clip(
+        1.2 - 1.5 * heat,
+        0,
+        1,
+    )
+
+    color = np.stack(
+        [red, green, blue],
+        axis=-1,
+    )
+
+    base = np.stack(
+        [gray] * 3,
+        axis=-1,
+    )
 
     result = np.clip(
-        0.55 * base + 0.45 * color, 0, 1
+        0.55 * base + 0.45 * color,
+        0,
+        1,
     )
 
     image = Image.fromarray(
@@ -90,12 +141,20 @@ def overlay_png(original, cam):
     )
 
     buffer = io.BytesIO()
-    image.save(buffer, format="PNG")
+
+    image.save(
+        buffer,
+        format="PNG",
+    )
 
     return base64.b64encode(
         buffer.getvalue()
     ).decode("utf-8")
 
+
+# ============================================================
+# GRAD-CAM++ EXPLANATION
+# ============================================================
 
 def generate_explanation(
     model,
@@ -104,62 +163,95 @@ def generate_explanation(
     original_image,
     device,
 ):
-    target_name = TARGET_LAYERS[model_name]
-    target = model.get_submodule(target_name)
 
-    captured = {}
+    target_layer = get_target_layer(
+        model,
+        model_name,
+    )
 
-    def hook(module, inputs, output):
-        captured["activation"] = output
+    reshape_transform = get_reshape_transform(
+        model_name
+    )
 
-    handle = target.register_forward_hook(hook)
+    model.eval()
 
-    try:
-        model.eval()
-        x = input_tensor.to(device).detach()
+    x = input_tensor.to(device)
 
-        with torch.enable_grad():
-            x.requires_grad_(True)
-            logits = model(x)
-            score = logits.reshape(-1)[0]
-            activation = captured["activation"]
+    # GradCAMPlusPlus internally handles activation hooks,
+    # gradient computation and attribution generation.
+    #
+    # Do not wrap this operation in inference_mode().
 
-            gradient = torch.autograd.grad(
-                score,
-                activation,
-                retain_graph=False,
-                create_graph=False,
-            )[0]
+    with GradCAMPlusPlus(
+        model=model,
+        target_layers=[target_layer],
+        reshape_transform=reshape_transform,
+    ) as cam_generator:
 
-        cam = make_cam(
-            activation.detach(),
-            gradient.detach(),
-            model_name,
+        grayscale_cam = cam_generator(
+            input_tensor=x,
+            targets=[
+                ClassifierOutputTarget(0)
+            ],
+        )[0]
+
+    if not np.isfinite(grayscale_cam).all():
+        raise ValueError(
+            "Non-finite attribution map"
         )
 
-        return {
-            "status": "success",
-            "score": float(
-                torch.sigmoid(score.detach()).item()
-            ),
-            "target_layer": target_name,
-            "activation_shape": list(activation.shape),
-            "heatmap_size": "224x224",
-            "overlay_png_base64": overlay_png(
-                original_image, cam
-            ),
-            "cam": cam.detach(),
-            "method": "Gradient-based Grad-CAM++ approximation",
-            "notice": (
-                "Experimental research visualization. "
-                "Not a clinical diagnosis. "
-                "Higher-order Grad-CAM++ verification is pending."
-            ),
-        }
+    grayscale_cam = np.clip(
+        grayscale_cam.astype(np.float32),
+        0.0,
+        1.0,
+    )
 
-    finally:
-        handle.remove()
+    if (
+        grayscale_cam.max() -
+        grayscale_cam.min()
+    ) < 1e-8:
 
+        raise ValueError(
+            "Degenerate attribution map"
+        )
+
+    cam_tensor = torch.from_numpy(
+        grayscale_cam.copy()
+    ).to(device)
+
+    # Calculate the positive-class probability.
+    with torch.no_grad():
+
+        logits = model(x).reshape(-1)
+
+        score = torch.sigmoid(
+            logits[0]
+        ).item()
+
+    return {
+        "status": "success",
+        "score": float(score),
+        "target_layer": TARGET_LAYERS[model_name],
+        "activation_shape": None,
+        "heatmap_size": "224x224",
+        "overlay_png_base64": overlay_png(
+            original_image,
+            cam_tensor,
+        ),
+        "cam": cam_tensor.detach(),
+        "method": "Grad-CAM++ (pytorch-grad-cam)",
+        "notice": (
+            "Experimental research visualization. "
+            "Not a clinical diagnosis. "
+            "Attribution quality and faithfulness require "
+            "independent validation."
+        ),
+    }
+
+
+# ============================================================
+# DELETION DIAGNOSTIC
+# ============================================================
 
 def normalized_mean_baseline(x):
     """
@@ -169,40 +261,69 @@ def normalized_mean_baseline(x):
     return torch.zeros_like(x)
 
 
-def deletion_test(model, input_tensor, cam, device):
-    """
-    Progressively replace the highest-attribution pixels
-    with the normalized mean-image baseline.
-    """
+def deletion_test(
+    model,
+    input_tensor,
+    cam,
+    device,
+):
+
     x = input_tensor.to(device).detach()
 
     with torch.no_grad():
+
         original_score = torch.sigmoid(
             model(x).reshape(-1)[0]
         ).item()
 
     cam = cam.detach().to(device)
-    order = torch.argsort(cam.flatten(), descending=True)
 
-    fractions = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5]
+    order = torch.argsort(
+        cam.flatten(),
+        descending=True,
+    )
+
+    fractions = [
+        0.0,
+        0.1,
+        0.2,
+        0.3,
+        0.4,
+        0.5,
+    ]
+
     curve = []
 
     baseline = normalized_mean_baseline(x)
 
     for fraction in fractions:
-        count = int(len(order) * fraction)
+
+        count = int(
+            len(order) * fraction
+        )
 
         mask = torch.ones(
             224 * 224,
             device=device,
             dtype=x.dtype,
         )
-        mask[order[:count]] = 0
-        mask = mask.reshape(1, 1, 224, 224)
 
-        masked = x * mask + baseline * (1 - mask)
+        mask[order[:count]] = 0
+
+        mask = mask.reshape(
+            1,
+            1,
+            224,
+            224,
+        )
+
+        masked = (
+            x * mask
+            + baseline * (1 - mask)
+        )
 
         with torch.no_grad():
+
             score = torch.sigmoid(
                 model(masked).reshape(-1)[0]
             ).item()
@@ -218,13 +339,21 @@ def deletion_test(model, input_tensor, cam, device):
         "score_drop_at_50_percent": (
             original_score - curve[-1]["score"]
         ),
-        "mask_baseline": "ImageNet mean in normalized space",
+        "mask_baseline": (
+            "ImageNet mean in normalized space"
+        ),
         "interpretation": (
             "Score reduction after removing highly attributed "
             "regions is a diagnostic of attribution faithfulness. "
             "It is not conclusive and depends on the masking baseline."
         ),
     }
+
+
+# ============================================================
+# ATTRIBUTION STABILITY DIAGNOSTIC
+# ============================================================
+
 
 
 def stability_test(
@@ -235,9 +364,18 @@ def stability_test(
     device,
 ):
     """
-    Compare attribution maps after small Gaussian perturbations
-    in normalized input space. No [0,1] clamp is applied.
+    Repeated Grad-CAM++ stability test.
+
+    Failed or degenerate perturbations are recorded,
+    never silently treated as successful comparisons.
     """
+
+    import numpy as np
+
+    n_perturbations = 20
+    perturbation_std = 0.01
+    random_seed = 42
+
     baseline = generate_explanation(
         model,
         model_name,
@@ -248,37 +386,104 @@ def stability_test(
 
     x = input_tensor.to(device).detach()
 
-    # Small perturbation in normalized tensor space.
-    noise = torch.randn_like(x) * 0.01
-    perturbed = x + noise
+    generator = torch.Generator(device=x.device)
+    generator.manual_seed(random_seed)
 
-    changed = generate_explanation(
-        model,
-        model_name,
-        perturbed,
-        original_image,
-        device,
-    )["cam"]
+    similarities = []
+    failed_indices = []
 
-    a = baseline.flatten()
-    b = changed.flatten()
+    for index in range(n_perturbations):
 
-    similarity = F.cosine_similarity(
-        a.unsqueeze(0),
-        b.unsqueeze(0),
-    ).item()
+        noise = torch.randn(
+            x.shape,
+            generator=generator,
+            device=x.device,
+            dtype=x.dtype,
+        ) * perturbation_std
+
+        perturbed = x + noise
+
+        try:
+            changed = generate_explanation(
+                model,
+                model_name,
+                perturbed,
+                original_image,
+                device,
+            )["cam"]
+
+        except ValueError as exc:
+            if "Degenerate attribution map" not in str(exc):
+                raise
+
+            failed_indices.append(index + 1)
+            continue
+
+        a = baseline.flatten()
+        b = changed.flatten()
+
+        similarity = F.cosine_similarity(
+            a.unsqueeze(0),
+            b.unsqueeze(0),
+        ).item()
+
+        similarities.append(float(similarity))
+
+    values = np.asarray(similarities, dtype=np.float64)
+
+    if len(values) == 0:
+        return {
+            "status": "inconclusive",
+            "cosine_similarity": None,
+            "cosine_similarity_std": None,
+            "cosine_similarity_min": None,
+            "cosine_similarity_max": None,
+            "individual_similarities": [],
+            "n_perturbations": n_perturbations,
+            "n_successful": 0,
+            "n_failed": len(failed_indices),
+            "failed_indices": failed_indices,
+            "perturbation_std": perturbation_std,
+            "random_seed": random_seed,
+            "reason": "No valid perturbed attribution maps.",
+        }
+
+    status = (
+        "complete"
+        if len(values) == n_perturbations
+        else "partial"
+    )
 
     return {
-        "cosine_similarity": float(similarity),
-        "perturbation_std": 0.01,
+        "status": status,
+        "cosine_similarity": float(values.mean()),
+        "cosine_similarity_std": (
+            float(values.std(ddof=1))
+            if len(values) > 1
+            else None
+        ),
+        "cosine_similarity_min": float(values.min()),
+        "cosine_similarity_max": float(values.max()),
+        "individual_similarities": similarities,
+        "n_perturbations": n_perturbations,
+        "n_successful": len(values),
+        "n_failed": len(failed_indices),
+        "failed_indices": failed_indices,
+        "perturbation_std": perturbation_std,
         "perturbation_space": "ImageNet-normalized input",
+        "random_seed": random_seed,
         "interpretation": (
-            "Higher similarity indicates greater attribution "
-            "stability for this particular perturbation. "
-            "Repeat across images and random seeds for robust evidence."
+            "Statistics use valid perturbations only. "
+            "Incomplete results must be interpreted cautiously."
         ),
     }
 
+
+
+
+# ============================================================
+# WEIGHT RANDOMIZATION DIAGNOSTIC
+# ============================================================
 
 def weight_randomization_test(
     model,
@@ -287,18 +492,20 @@ def weight_randomization_test(
     original_image,
     device,
 ):
+
     """
     Compare trained-model attribution with attribution
     from a copy whose parameters have been randomized.
 
-    A degenerate randomized map is reported as inconclusive.
     The original trained model is never modified.
     """
-    import copy
 
-    randomized_model = copy.deepcopy(model).to(device).eval()
+    randomized_model = copy.deepcopy(
+        model
+    ).to(device).eval()
 
     try:
+
         trained = generate_explanation(
             model,
             model_name,
@@ -307,14 +514,17 @@ def weight_randomization_test(
             device,
         )["cam"]
 
-        # Randomize all learned parameters in the copied model.
+        # Randomize all learned parameters in the copy.
         with torch.no_grad():
+
             for parameter in randomized_model.parameters():
+
                 parameter.copy_(
                     torch.randn_like(parameter) * 0.02
                 )
 
         try:
+
             randomized = generate_explanation(
                 randomized_model,
                 model_name,
@@ -324,6 +534,7 @@ def weight_randomization_test(
             )["cam"]
 
         except ValueError as exc:
+
             if "Degenerate attribution map" not in str(exc):
                 raise
 
@@ -353,7 +564,8 @@ def weight_randomization_test(
         }
 
     finally:
+
         del randomized_model
+
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-

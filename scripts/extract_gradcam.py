@@ -1,10 +1,12 @@
-﻿import argparse
+﻿
+import argparse
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import torch
 from PIL import Image
+from torch.utils.data import Subset
 from pytorch_grad_cam import GradCAMPlusPlus
 from pytorch_grad_cam.utils.model_targets import ClassifierOutputTarget
 from pytorch_grad_cam.utils.image import show_cam_on_image
@@ -22,19 +24,21 @@ def parse_args():
     parser.add_argument("--split-csv", required=True)
     parser.add_argument("--image-dir", required=True)
     parser.add_argument("--output-dir", required=True)
+    parser.add_argument(
+        "--split",
+        choices=["train", "validation", "test"],
+        default="test",
+    )
     parser.add_argument("--device", default="auto")
-    parser.add_argument("--limit", type=int, default=0,
-                        help="Optional image limit for smoke testing.")
+    parser.add_argument("--limit", type=int, default=0)
     return parser.parse_args()
 
 
 def reshape_swin(tensor):
-    # [B, H, W, C] -> [B, C, H, W]
     return tensor.permute(0, 3, 1, 2)
 
 
 def reshape_xcit(tensor):
-    # [B, N, C] -> [B, C, H, W]
     batch, tokens, channels = tensor.shape
     height = width = int(tokens ** 0.5)
 
@@ -96,13 +100,33 @@ def main():
         reshape_transform = reshape_xcit
 
     dataset = NIHCXRDataset(
-        split_csv, image_dir, "test", image_size=224
+        split_csv, image_dir, args.split, image_size=224
     )
 
-    if len(dataset) != 584:
+    expected_counts = {
+        "train": 2710,
+        "validation": 580,
+        "test": 584,
+    }
+
+    if len(dataset) != expected_counts[args.split]:
         raise ValueError(
-            f"Expected 584 test images, found {len(dataset)}."
+            f"Expected {expected_counts[args.split]} "
+            f"{args.split} images, found {len(dataset)}."
         )
+
+    # Use PA-only training data as the reference population.
+    if args.split == "train":
+        pa_indices = dataset.data.index[
+            dataset.data["View Position"] == "PA"
+        ].tolist()
+
+        if len(pa_indices) != 1355:
+            raise ValueError(
+                f"Expected 1355 PA training images, found {len(pa_indices)}."
+            )
+
+        dataset = Subset(dataset, pa_indices)
 
     total = len(dataset) if args.limit <= 0 else min(
         args.limit, len(dataset)
@@ -118,6 +142,7 @@ def main():
     print("Architecture:", args.model)
     print("Device:", device)
     print("Checkpoint epoch:", checkpoint.get("epoch"))
+    print("Split:", args.split)
     print("Images to process:", total)
     print("Target layer:", target_layer)
 
@@ -129,11 +154,9 @@ def main():
 
         for index in range(total):
             sample = dataset[index]
-
             input_tensor = sample["image"].unsqueeze(0).to(device)
             targets = [ClassifierOutputTarget(0)]
 
-            # Grad-CAM++ requires gradients; do not use inference_mode here.
             grayscale_cam = cam(
                 input_tensor=input_tensor,
                 targets=targets,
@@ -155,13 +178,8 @@ def main():
             image_name = sample["image_name"]
             safe_name = Path(image_name).stem
 
-            # Save quantitative attribution map.
-            np.save(
-                raw_dir / f"{safe_name}.npy",
-                grayscale_cam,
-            )
+            np.save(raw_dir / f"{safe_name}.npy", grayscale_cam)
 
-            # Reconstruct the same resized grayscale image for overlay.
             source_path = image_dir / image_name
             with Image.open(source_path) as source:
                 original = source.convert("L").resize((224, 224))

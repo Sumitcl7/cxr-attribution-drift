@@ -1,0 +1,26 @@
+# Illustrative configuration only. Validate and freeze values before research runs.
+project: cxr-attribution-drift
+status: prototype
+representations:
+  - output
+  - embedding
+  - attribution
+models:
+  - swin
+  - xcit
+  - vmamba
+comparison:
+  method: c2st
+  repeats: 10
+  test_size: 0.30
+  random_seed: 42
+calibration:
+  quantile: 0.99
+  freeze_before_shifted_test: true
+stream:
+  window_size: null   # Must be chosen and justified for the actual dataset.
+  shift_onset: null   # Must be defined before evaluation.
+validation:
+  patient_disjoint: required
+  disease_label_matching: required_for_controlled_ap_pa
+  mimic_external_validation: pending

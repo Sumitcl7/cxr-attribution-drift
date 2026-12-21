@@ -24,6 +24,9 @@ from backend.explainability import (
     weight_randomization_test,
 )
 
+from backend.feature_extraction import extract_model_features
+from backend.monitoring_engine import monitoring_engine
+
 
 # ============================================================
 # PROJECT CONFIGURATION
@@ -304,13 +307,50 @@ def health():
         ).exists(),
     }
 
+# ============================================================
+# MONITORING SESSION MANAGEMENT
+# ============================================================
 
+@app.post("/api/monitoring/start")
+def start_monitoring():
+
+    try:
+        return monitoring_engine.start_session()
+
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not start monitoring session: {exc}",
+        )
+
+
+@app.post("/api/monitoring/{session_id}/end")
+def end_monitoring(session_id: str):
+
+    try:
+        return monitoring_engine.end_session(session_id)
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc),
+        )
+
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not end monitoring session: {exc}",
+        )
 # ============================================================
 # LIVE INFERENCE
 # ============================================================
 
+
 @app.post("/api/infer")
-async def infer(file: UploadFile = File(...)):
+async def infer(
+    file: UploadFile = File(...),
+    monitoring_session_id: str | None = None,
+):
 
     validate_upload(file)
 
@@ -320,6 +360,10 @@ async def infer(file: UploadFile = File(...)):
 
     predictions = {}
 
+    # Retain extracted features for the monitoring integration.
+    # These are not exposed as raw arrays in the API response.
+    feature_batches = {}
+
     # Prevent simultaneous requests from competing for GPU memory.
     with INFERENCE_LOCK:
 
@@ -327,7 +371,7 @@ async def infer(file: UploadFile = File(...)):
 
             model = None
             input_tensor = None
-            logits = None
+            features = None
 
             try:
 
@@ -338,16 +382,23 @@ async def infer(file: UploadFile = File(...)):
 
                 input_tensor = tensor.to(DEVICE)
 
-                with torch.inference_mode():
-                    logits = model(input_tensor)
+                # One forward pass extracts logits, probabilities
+                # and the research-aligned embedding.
+                features = extract_model_features(
+                    model,
+                    name,
+                    input_tensor,
+                )
 
-                    score = torch.sigmoid(
-                        logits.reshape(-1)
-                    )[0].item()
+                score = float(
+                    features["probabilities"][0, 0]
+                )
+
+                feature_batches[name] = features
 
                 predictions[name] = {
-                    "score": round(float(score), 6),
-                    "percentage": round(float(score) * 100, 2),
+                    "score": round(score, 6),
+                    "percentage": round(score * 100, 2),
                     "predicted_class": (
                         "Positive class"
                         if score >= 0.5
@@ -370,14 +421,72 @@ async def infer(file: UploadFile = File(...)):
                     model.to("cpu")
 
                 del input_tensor
-                del logits
+                del features
 
                 gc.collect()
 
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
+                        # --------------------------------------------------------
+    # OPTIONAL MONITORING
+    # Only record an observation when a session ID is supplied.
+    # --------------------------------------------------------
 
-    return {
+    monitoring_result = None
+
+    if monitoring_session_id:
+
+        successful_models = [
+            name
+            for name in MODEL_NAMES
+            if (
+                name in feature_batches
+                and predictions.get(name, {}).get("status") == "success"
+            )
+        ]
+
+        if len(successful_models) != len(MODEL_NAMES):
+
+            monitoring_result = {
+                "status": "not_recorded",
+                "reason": (
+                    "All three models must complete inference "
+                    "before an observation can be recorded."
+                ),
+            }
+
+        else:
+
+            monitoring_features = {
+                name: {
+                    "output": feature_batches[name]["logits"],
+                    "embedding": feature_batches[name]["embeddings"],
+                }
+                for name in MODEL_NAMES
+            }
+
+            try:
+
+                monitoring_result = monitoring_engine.add_observation(
+                    monitoring_session_id,
+                    monitoring_features,
+                )
+
+            except ValueError as exc:
+
+                monitoring_result = {
+                    "status": "not_recorded",
+                    "reason": str(exc),
+                }
+
+            except Exception as exc:
+
+                monitoring_result = {
+                    "status": "error",
+                    "reason": str(exc),
+                }
+
+    response = {
         "filename": file.filename,
         "device": DEVICE,
         "image_size": "224x224",
@@ -387,6 +496,12 @@ async def infer(file: UploadFile = File(...)):
             "The 0.5 threshold is an experimental operating point."
         ),
     }
+
+    if monitoring_session_id:
+        response["monitoring"] = monitoring_result
+
+    return response
+
 
 
 # ============================================================
@@ -519,7 +634,7 @@ async def explain(file: UploadFile = File(...)):
     return {
         "filename": file.filename,
         "device": DEVICE,
-        "method": "Gradient-based Grad-CAM++ approximation",
+        "method": "Grad-CAM++ (pytorch-grad-cam)",
         "models": reports,
         "notice": (
             "Research explanations and perturbation diagnostics. "
