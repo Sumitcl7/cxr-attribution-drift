@@ -563,6 +563,16 @@ Dataset users should cite the original NIH ChestX-ray14 and PadChest dataset pub
 
 ## License
 
+This project is licensed under the **MIT License**.
+
+Copyright (c) 2026 Sumit Kumar.
+
+You are free to use, copy, modify, merge, publish, distribute, sublicense, and sell copies of the original project software, subject to the conditions of the MIT License.
+
+See the [LICENSE](LICENSE) file for the complete license text.
+
+**Note:** This license applies to the original code in this repository only. Third-party datasets, pretrained model weights, external implementations, and dependencies remain subject to their respective licenses and terms of use.
+
 
 **Project classification:** Experimental research software  
 **Research domain:** Explainable AI, medical imaging, and distribution-shift monitoring  
