@@ -563,7 +563,6 @@ Dataset users should cite the original NIH ChestX-ray14 and PadChest dataset pub
 
 ## License
 
-Add the appropriate license after confirming the intended permissions for the source code and any third-party components.
 
 **Project classification:** Experimental research software  
 **Research domain:** Explainable AI, medical imaging, and distribution-shift monitoring  
